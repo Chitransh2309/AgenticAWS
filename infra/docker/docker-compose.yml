@@ -1,0 +1,117 @@
+name: agentic-aws
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agentic
+      POSTGRES_PASSWORD: agentic
+      POSTGRES_DB: agentic_aws
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentic -d agentic_aws"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+psycopg2://agentic:agentic@postgres:5432/agentic_aws
+      REDIS_URL: redis://redis:6379/0
+      # Local-dev-only caller identity for sts:AssumeRole into a connected
+      # user's CFN-created role (plan §3) -- set in infra/docker/.env
+      # (git-ignored), not here. Unrelated to any end user's AWS account.
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-south-1}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../../apps/api:/app
+      - ../../packages/agentic_core:/packages/agentic_core
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  celery_worker:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+    command: celery -A app.core.celery_app worker --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://agentic:agentic@postgres:5432/agentic_aws
+      REDIS_URL: redis://redis:6379/0
+      # Needed by app/tasks/ec2_waiter.py's sts.assume_role call -- same
+      # local-dev-only caller identity as `backend` above (plan §3).
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-south-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../../apps/api:/app
+      - ../../packages/agentic_core:/packages/agentic_core
+
+  celery_beat:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+    command: celery -A app.core.celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://agentic:agentic@postgres:5432/agentic_aws
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ../../apps/api:/app
+      - ../../packages/agentic_core:/packages/agentic_core
+
+  frontend:
+    build:
+      context: ../../apps/web
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    volumes:
+      - ../../apps/web:/app
+      - /app/node_modules
+    environment:
+      NODE_ENV: development
+      NEXTAUTH_URL: http://localhost:3000
+      INTERNAL_API_BASE_URL: http://backend:8000
+      # NEXTAUTH_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET are secrets --
+      # set them in apps/web/.env.local (see .env.local.example), not here.
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
